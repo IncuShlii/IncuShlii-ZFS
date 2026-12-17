@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Never write to the assets used by the legacy panel installer.
+[[ -n $RELEASE_TAG && ${RELEASE_TAG,,} != debian-zfs ]] || exit 1
 cd output
 shopt -s nullglob
 packages=(*.tar.gz)

@@ -4,27 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       debian_image:
-        description: Debian 12 / 13
+        description: Debian 12 bookworm / 13 trixie（普通和 Cloud，amd64 + arm64）
         type: choice
         required: true
         default: bookworm
         options: [bookworm, trixie]
-      source:
-        description: distro 保留原模块格式，latest 或 2.4.5 构建完整包
-        type: choice
-        required: true
-        default: distro
-        options: [distro, latest, '2.4.5']
-      kernels:
-        description: latest / latest-3 / all / 完整内核版本（空格或逗号分隔）
-        type: string
-        required: true
-        default: all
-      architectures:
-        description: amd64 / arm64 / amd64 arm64
-        type: string
-        required: true
-        default: amd64 arm64
       plan_only:
         description: 仅预览目标列表，不编译或发布
         type: boolean
@@ -34,7 +18,7 @@ on:
         type: boolean
         default: false
       release_tag:
-        description: Release 标签（完整包默认自动切换到 Debian-OpenZFS）
+        description: 默认 Debian-ZFS 自动追加上游版本号
         type: string
         required: true
         default: Debian-ZFS
@@ -54,7 +38,7 @@ permissions:
 
 env:
   IMAGE: debian:${{ inputs.debian_image }}
-  RELEASE_TAG: ${{ inputs.source != 'distro' && inputs.release_tag == 'Debian-ZFS' && 'Debian-OpenZFS' || inputs.release_tag }}
+  RELEASE_TAG: ${{ inputs.release_tag }}
   SKIP: ${{ inputs.skip_existing_release }}
 
 jobs:
@@ -62,6 +46,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
+      release_tag: ${{ steps.plan.outputs.release_tag }}
       count: ${{ steps.plan.outputs.count }}
       matrix: ${{ steps.plan.outputs.matrix }}
       version: ${{ steps.plan.outputs.version }}
@@ -71,16 +56,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-qemu-action@v4
-        if: contains(inputs.architectures, 'arm64')
         with:
           platforms: arm64
       - run: python3 -m unittest discover -s ci
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          MODE: ${{ inputs.source }}
-          KERNELS: ${{ inputs.kernels }}
-          ARCHITECTURES: ${{ inputs.architectures }}
+          MODE: latest
+          KERNELS: all
+          ARCHITECTURES: amd64 arm64
           ARM_RUNNER: ${{ inputs.arm_runner }}
         run: bash ci/prepare.sh
 
@@ -113,7 +97,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
-          path: output/${{ matrix.artifact }}.tar.gz*
+          path: output/*.tar.gz*
           if-no-files-found: error
           retention-days: 14
 
@@ -124,7 +108,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: write
-    concurrency: zfs-release-${{ inputs.release_tag }}
+    concurrency: zfs-release-${{ needs.plan.outputs.release_tag }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -136,6 +120,7 @@ jobs:
       - name: Verify and publish
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
           GH_REPO: ${{ github.repository }}
           COUNT: ${{ needs.plan.outputs.count }}
         run: bash ci/publish.sh

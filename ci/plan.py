@@ -30,62 +30,42 @@ def number_order(s):
     return tuple(map(int, re.findall(r"\d+", s)))
 
 
-def select(image, arch, available, request):
-    kinds = {k: classify(image, arch, k) for k in available}
-    kinds = {k: v for k, v in kinds.items() if v}
-    if request != "all" and not re.fullmatch(r"latest(?:-[1-9]\d?)?", request):
-        return sorted(set(words(request)) & kinds.keys())
-    groups = {}
-    for k, group in kinds.items():
-        groups.setdefault(group, []).append(k)
-    if not groups:
+def select(image, arch, available):
+    kernels = {k for k in available if classify(image, arch, k)}
+    if not kernels:
         raise ValueError(f"No supported headers in {image} for {arch}")
-    if request == "all":
-        return sorted(kinds, key=number_order, reverse=True)
-    count = int(request.split("-")[1]) if "-" in request else 1
-    selected = []
-    for group in groups.values():
-        selected.extend(sorted(group, key=number_order, reverse=True)[:count])
-    return selected
+    return sorted(kernels, key=number_order, reverse=True)
 
 
 def matrix(image, catalogs, request, version, existing, arm_runner):
     if image not in IMAGES or not catalogs or not set(catalogs) <= ARCHES:
         raise ValueError("Unsupported image or architecture")
-    if image in UBUNTU and (not version or request != "all" or set(catalogs) != ARCHES):
-        raise ValueError("Ubuntu requires upstream ZFS, both architectures and all generic headers")
-    rows, found = [], set()
+    if not version or request != "all" or set(catalogs) != ARCHES:
+        raise ValueError("Expected upstream ZFS, both architectures and all supported headers")
+    rows = []
     for arch, headers in catalogs.items():
-        for kernel in select(image, arch, headers, request):
-            found.add(kernel)
-            name = (f"openzfs-{version}-{image.replace(':', '-')}-{arch}-{kernel}"
-                    if version else f"zfs-modules-{kernel}")
+        for kernel in select(image, arch, headers):
+            name = f"openzfs-{version}-{image.replace(':', '-')}-{arch}-{kernel}"
             if name + ".tar.gz" in existing:
                 print("Already published:", name)
                 continue
             rows.append(dict(arch=arch, kernel=kernel, artifact=name,
                              runner=arm_runner if arch == "arm64" else "ubuntu-24.04"))
-    if request != "all" and not re.fullmatch(r"latest(?:-[1-9]\d?)?", request):
-        missing = set(words(request)) - found
-        if missing:
-            raise ValueError(f"Unavailable or unsupported exact headers: {sorted(missing)}")
     return rows
 
 
 def batches(image, rows):
-    if image not in UBUNTU:
-        jobs = rows
-    else:
-        jobs = []
-        for arch in sorted(ARCHES):
-            targets = [row for row in rows if row["arch"] == arch]
-            for i in range(0, len(targets), BATCH_SIZE):
-                group = targets[i:i+BATCH_SIZE]
-                jobs.append(dict(arch=arch, runner=group[0]["runner"],
-                                 kernel=" ".join(row["kernel"] for row in group),
-                                 artifact=f"generic-{arch}-{i // BATCH_SIZE + 1}"))
+    prefix = "generic" if image in UBUNTU else "debian"
+    jobs = []
+    for arch in sorted(ARCHES):
+        targets = [row for row in rows if row["arch"] == arch]
+        for i in range(0, len(targets), BATCH_SIZE):
+            group = targets[i:i+BATCH_SIZE]
+            jobs.append(dict(arch=arch, runner=group[0]["runner"],
+                             kernel=" ".join(row["kernel"] for row in group),
+                             artifact=f"{prefix}-{arch}-{i // BATCH_SIZE + 1}"))
     if len(jobs) > 256:
-        raise ValueError("Over 256 jobs. Increase batch size or narrow Debian selection.")
+        raise ValueError("Over 256 jobs. Increase batch size.")
     return jobs
 
 
@@ -114,7 +94,7 @@ def main():
         print("matrix=" + json.dumps({"include": jobs}, separators=(",", ":")), file=out)
         print(f"count={len(rows)}", file=out)
     with open(env["GITHUB_STEP_SUMMARY"], "a") as summary:
-        print(f"### {image} · ZFS {env['VERSION'] or 'distro'} · {len(rows)} new targets · {len(jobs)} jobs", file=summary)
+        print(f"### {image} · ZFS {env['VERSION']} · {len(rows)} new targets · {len(jobs)} jobs", file=summary)
         for row in rows:
             print("- " + row["artifact"] + ".tar.gz", file=summary)
 

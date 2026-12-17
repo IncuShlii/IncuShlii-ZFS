@@ -38,21 +38,28 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(self.plan(headers, existing=skip), rows[1:])
         self.assertEqual(len(self.plan(headers, existing=skip, version="2.4.6")), 2)
 
-    def test_legacy_debian(self):
-        k = "6.12.74+deb13+1-cloud-arm64"
-        headers = {"arm64": [k, "6.12.74+deb13+1-rt-arm64", "6.12-arm64",
-                             "6.12.74+deb13+1-arm64", "6.12.74+deb13+1-common"]}
-        rows = self.plan(headers, "all", image="debian:trixie", version="")
-        self.assertEqual(len(rows), 2)
-        self.assertIn("zfs-modules-" + k, [x["artifact"] for x in rows])
-        self.assertEqual(self.plan(headers, k, image="debian:trixie", version="",
-                                   existing={"zfs-modules-" + k + ".tar.gz"}), [])
+    def test_debian_both_flavors_both_architectures(self):
+        for image, base in (("debian:bookworm", "6.1.0-37"), ("debian:trixie", "6.12.74+deb13+1")):
+            headers = {a: [f"{base}-{a}", f"{base}-cloud-{a}", f"{base}-rt-{a}",
+                           f"{base}-common", f"6.12-{a}"] for a in ("amd64", "arm64")}
+            rows = self.plan(headers, image=image)
+            self.assertEqual(len(rows), 4)
+            for row in rows:
+                self.assertIn(row["kernel"], headers[row["arch"]][:2])
+                self.assertTrue(row["artifact"].startswith("openzfs-2.4.5-debian-"))
+            jobs = batches(image, rows)
+            self.assertEqual(len(jobs), 2)
+            for job in jobs:
+                self.assertCountEqual(job["kernel"].split(), headers[job["arch"]][:2])
+            skip = {r["artifact"] + ".tar.gz" for r in rows}
+            self.assertEqual(self.plan(headers, image=image, existing=skip), [])
 
-    def test_debian_explicit_mixed_arch(self):
-        a, b = "6.1.0-37-amd64", "6.1.0-39-cloud-arm64"
-        rows = self.plan({"amd64": [a], "arm64": [b]}, f"{a},{b} {a}", image="debian:bookworm")
-        self.assertEqual(len(rows), 2)
-        self.assertTrue(rows[0]["artifact"].startswith("openzfs-2.4.5-debian-bookworm-"))
+    def test_debian_legacy_asset_does_not_mask_full_package(self):
+        headers = {a: [f"6.1.0-37-{a}"] for a in ("amd64", "arm64")}
+        old = {"zfs-modules-6.1.0-37-amd64.tar.gz"}
+        self.assertEqual(len(self.plan(headers, image="debian:bookworm", existing=old)), 2)
+        with self.assertRaises(ValueError):
+            self.plan(headers, image="debian:bookworm", version="")
 
     def test_missing_or_invalid(self):
         for image in UBUNTU:
