@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import tarfile
+import time
 from pathlib import Path
 
 from plan import IMAGES, ARCHES, classify
@@ -60,13 +61,26 @@ def verify(path, version, digest, distro):
 
 
 def inventory(repo, tag):
-    out = gh("api", "--paginate", f"repos/{repo}/releases?per_page=100",
-             "--jq", f'.[] | select(.tag_name=="{tag}") | .id').strip()
-    if not out:
-        return None
+    # Do not infer an absent release from a stale list or an authorization error.
+    result = subprocess.run(["gh", "api", f"repos/{repo}/releases/tags/{tag}", "--jq", ".id"],
+                            capture_output=True, text=True)
+    if result.returncode:
+        if "HTTP 404" in result.stderr:
+            return None
+        raise RuntimeError(result.stderr)
+    rid = int(result.stdout.strip())
     return {a["name"]: a.get("digest") for page in json.loads(gh(
-        "api", "--paginate", "--slurp", f"repos/{repo}/releases/{int(out)}/assets?per_page=100"))
+        "api", "--paginate", "--slurp", f"repos/{repo}/releases/{rid}/assets?per_page=100"))
         for a in page}
+
+
+def confirmed(repo, tag, expected):
+    for pause in (0, 3, 6, 12, 24, 48):
+        time.sleep(pause)
+        live = inventory(repo, tag)
+        if live is not None and all(live.get(k) == "sha256:" + v for k, v in expected.items()):
+            return live
+    raise RuntimeError(f"Release or asset digests not confirmed: {tag}")
 
 
 def main():
@@ -98,8 +112,7 @@ def main():
         branch = api(f"repos/{repo}")["default_branch"]
         gh("release", "create", tag, "--target", branch, "--title", tag,
            "--notes", "Prebuilt OpenZFS packages. See build-*.json for original commits and checksums.")
-        live = inventory(repo, tag)
-        require(live is not None, "Could not confirm Release creation")
+        live = confirmed(repo, tag, {})
     skip = env.get("SKIP", "true") == "true"
     todo = []
     for name, value in expected.items():
@@ -111,9 +124,7 @@ def main():
     for i in range(0, len(todo), 20):
         gh("release", "upload", tag, *todo[i:i+20], *([] if skip else ["--clobber"]))
         print("Uploaded", min(i+20, len(todo)), "/", len(todo), flush=True)
-    live = inventory(repo, tag)
-    for name, value in expected.items():
-        require(live.get(name) == "sha256:" + value, f"Remote digest mismatch: {name}")
+    confirmed(repo, tag, expected)
     print(f"Verified {len(packages)} packages for {tag}, source run {run}")
 
 
