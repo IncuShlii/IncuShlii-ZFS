@@ -9,12 +9,16 @@ on:
         required: true
         default: bookworm
         options: [bookworm, trixie]
+      retry_targets:
+        description: 仅补构指定目标（架构/内核，空格分隔，留空构建全部）
+        type: string
+        required: false
       plan_only:
         description: 仅预览目标列表，不编译或发布
         type: boolean
         default: false
       publish_release:
-        description: 构建全部成功后上传 Release
+        description: 发布通过校验的包，保留失败内核报告
         type: boolean
         default: false
       release_tag:
@@ -62,6 +66,7 @@ jobs:
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+          RETRY_TARGETS: ${{ inputs.retry_targets }}
           MODE: latest
           KERNELS: all
           ARCHITECTURES: amd64 arm64
@@ -95,6 +100,7 @@ jobs:
           DIGEST: ${{ needs.plan.outputs.digest }}
         run: bash ci/build.sh
       - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && hashFiles('output/*.tar.gz.sha256') != '' }}
         with:
           name: ${{ matrix.artifact }}
           path: output/*.tar.gz*
@@ -103,7 +109,7 @@ jobs:
 
   publish:
     needs: [plan, build]
-    if: inputs.publish_release && !inputs.plan_only && needs.plan.outputs.count != '0'
+    if: ${{ !cancelled() && inputs.publish_release && !inputs.plan_only && needs.plan.result == 'success' && needs.plan.outputs.count != '0' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -123,4 +129,7 @@ jobs:
           RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
           GH_REPO: ${{ github.repository }}
           COUNT: ${{ needs.plan.outputs.count }}
-        run: bash ci/publish.sh
+          PARTIAL: ${{ needs.build.result != 'success' }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          DIGEST: ${{ needs.plan.outputs.digest }}
+        run: python3 ci/release.py

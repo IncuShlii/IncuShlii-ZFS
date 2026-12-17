@@ -1,0 +1,60 @@
+name: Republish verified ZFS artifacts
+on:
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: 已结束的 Ubuntu 或 Debian 构建 Run ID（只补发布，不重新编译）
+        required: true
+        type: string
+      version:
+        description: 源构建使用的 OpenZFS 版本
+        required: true
+        type: string
+        default: '2.4.5'
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    concurrency: zfs-recovery
+    env:
+      SOURCE_RUN: ${{ inputs.source_run }}
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      SKIP: 'true'
+      PARTIAL: 'true'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check provenance
+        run: |
+          set -euo pipefail
+          [[ $SOURCE_RUN =~ ^[0-9]+$ && $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" > run.json
+          jq -e --arg repo "$GITHUB_REPOSITORY" '.event=="workflow_dispatch" and .head_branch=="main" and .head_repository.full_name==$repo and .status=="completed" and (.conclusion=="success" or .conclusion=="failure")' run.json
+          case "$(jq -r .path run.json)" in
+            .github/workflows/build-ubuntu-zfs-modules.yml) distro=Ubuntu; pattern=generic ;;
+            .github/workflows/build-zfs-modules.yml) distro=Debian; pattern=debian ;;
+            *) exit 1 ;;
+          esac
+          sha=$(jq -er .head_sha run.json)
+          gh api "repos/$GITHUB_REPOSITORY/compare/$sha...$GITHUB_SHA" --jq .status | grep -Ex 'ahead|identical'
+          digest=$(gh api "repos/openzfs/zfs/releases/tags/zfs-$VERSION" | jq -er --arg name "zfs-$VERSION.tar.gz" 'select(.draft==false and .prerelease==false) | .assets[] | select(.name==$name) | .digest | capture("^sha256:(?<hash>[0-9a-f]{64})$").hash')
+          echo "SOURCE_SHA=$sha" >> "$GITHUB_ENV"
+          echo "DIGEST=$digest" >> "$GITHUB_ENV"
+          echo "IMAGE=${distro,,}" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=$distro-ZFS-$VERSION" >> "$GITHUB_ENV"
+          echo "PATTERN=$pattern-*" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.source_run }}
+          pattern: ${{ env.PATTERN }}
+          path: output
+          merge-multiple: true
+      - run: python3 ci/release.py

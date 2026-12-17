@@ -79,6 +79,17 @@ def catalog(image, arch):
             if line.startswith("linux-headers-")}
 
 
+def restrict(rows, targets):
+    if not targets.strip():
+        return rows
+    wanted = set(words(targets))
+    selected = [row for row in rows if row["arch"] + "/" + row["kernel"] in wanted]
+    missing = wanted - {r["arch"] + "/" + r["kernel"] for r in selected}
+    if missing:
+        raise ValueError(f"Targets unavailable or already published: {sorted(missing)}")
+    return selected
+
+
 def main():
     env = os.environ
     image = env["IMAGE"]
@@ -88,6 +99,7 @@ def main():
     rows = matrix(image, {a: catalog(image, a) for a in arches}, env["KERNELS"].strip(),
                   env["VERSION"],
                   set(Path("existing.txt").read_text().splitlines()), env["ARM_RUNNER"])
+    rows = restrict(rows, env.get("RETRY_TARGETS", ""))
     jobs = batches(image, rows)
     print(json.dumps(jobs, indent=2))
     with open(env["GITHUB_OUTPUT"], "a") as out:

@@ -105,8 +105,26 @@ source_sha256=$DIGEST
 META
   sha256sum ./*.deb metadata.txt > SHA256SUMS
   sha256sum -c SHA256SUMS
-  tar -czf "/workspace/output/$name.tar.gz" ./*.deb metadata.txt SHA256SUMS
+  tar -czf "/workspace/output/$name.part" ./*.deb metadata.txt SHA256SUMS
+  mv "/workspace/output/$name.part" "/workspace/output/$name.tar.gz"
 )
+failed=0
 for kernel in "${kernels[@]}"; do
-  build_kernel "$kernel"
+  # An if/|| around a bash function would suppress errexit inside the build.
+  log="$work/$kernel.log"
+  build_kernel "$kernel" >"$log" 2>&1 &
+  pid=$!
+  if wait "$pid"; then
+    tail -n 12 "$log"
+  else
+    failed=1
+    tail -n 80 "$log"
+    reason=build-failed
+    if grep -Fq "GPL-only symbol 'mnt_user_ns'" "$log"; then
+      reason=incompatible-GPL-only-mnt_user_ns
+    fi
+    echo "FAILED $DEB_TARGET_ARCH/$kernel $reason" >&2
+    echo "$reason" > "/workspace/output/$kernel.failed"
+  fi
 done
+exit "$failed"

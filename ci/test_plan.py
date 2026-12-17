@@ -1,6 +1,6 @@
 import unittest
 
-from plan import UBUNTU, batches, matrix
+from plan import UBUNTU, batches, matrix, restrict
 
 
 class PlanTests(unittest.TestCase):
@@ -72,6 +72,17 @@ class PlanTests(unittest.TestCase):
             self.plan({"amd64": []}, image="debian:oldstable")
         with self.assertRaises(ValueError):
             self.plan({"amd64": ["6.1.0-37-amd64"]}, "6.1.0-38-amd64", image="debian:bookworm")
+
+    def test_retry_exact(self):
+        headers = {a: ["6.2.0-39-generic", "6.5.0-14-generic"] for a in ("amd64", "arm64")}
+        rows = self.plan(headers, image="ubuntu:jammy")
+        self.assertEqual(restrict(rows, ""), rows)
+        retry = restrict(rows, "amd64/6.2.0-39-generic,arm64/6.5.0-14-generic")
+        self.assertEqual(len(retry), 2)
+        self.assertEqual(retry[0]["arch"], "amd64")
+        self.assertEqual(retry[0]["kernel"], "6.2.0-39-generic")
+        with self.assertRaises(ValueError):
+            restrict(rows, "amd64/6.2.0-40-generic")
 
     def test_matrix_limit(self):
         headers = [f"6.8.0-{i}-generic" for i in range(513)]
