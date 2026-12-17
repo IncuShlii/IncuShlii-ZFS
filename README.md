@@ -1,86 +1,66 @@
-# IncuShlii-Debian-ZFS
+# IncuShlii Debian / Ubuntu ZFS 构建
 
-Debian ZFS DKMS 预编译模块打包工具。
+在 GitHub Actions 的目标发行版容器内为指定内核构建。支持两个手动入口。只生成构建产物，不连接节点、不安装到宿主机、不自动升级存储池。
 
-本项目可以在 Debian 编译机本地运行，也可以通过 GitHub Actions 在 Debian
-Docker 容器中构建产物包。
+| Actions 入口 | 镜像 | 默认值 | 默认 Release 标签 |
+| --- | --- | --- | --- |
+| Build Debian ZFS modules | bookworm (12)、trixie (13) | distro、all、amd64 arm64 | Debian-ZFS |
+| Build Ubuntu ZFS modules | jammy (22.04)、noble (24.04)、resolute (26.04)、stonking (26.10) | 官方最新稳定版、全部 generic、amd64 和 arm64 | Ubuntu-ZFS-<版本> |
 
-## 产物
+## 第一次运行
 
-构建完成后会生成：
+在 Actions 中选对应入口，点击 Run workflow。可先勾选 `plan_only`，在 Summary 查看将要编译的文件名。取消勾选后才会启动矩阵。默认不发布，成功产物在 Artifacts 中保留 14 天。
 
-- `output/zfs-modules-<kernel-version>.tar.gz`
+Ubuntu 每次选择一个系统版本，默认 noble。自动解析一次 [OpenZFS 最新正式版](https://github.com/openzfs/zfs/releases/latest)，所有任务使用同一版本和源码摘要。默认 Release 按版本隔离，例如 `Ubuntu-ZFS-2.4.5`。选择自定义标签时请注意单个 Release 的资产数量限制。旧标签和现有节点不会被自动修改。
 
-压缩包内包含：
+先用 `plan_only` 检查规模。完整构建可能耗时较长。发布需要手动勾选 `publish_release`，每次运行都会重新检查上游版本。在测试节点验证实际加载的模块、重启和存储池导入后再用于现有节点。
 
-- `modules/*.ko*`
-- `metadata.txt`
+## 版本与格式
 
-## 本地构建
+- Debian 的 `distro` 保留旧部署脚本兼容格式。在构建容器内使用发行版 zfs-dkms 构建，产物为 `zfs-modules-<kernel>.tar.gz`，内有 `modules/*.ko*` 和 `metadata.txt`。节点仍需自行提供匹配的用户态工具。旧包名不含 ZFS 版本，更新相同内核时需手动关闭跳过选项。
+- Ubuntu 固定使用 latest，Debian 完整包可选 `latest` 或 `2.4.5`。前者在规划时从 [OpenZFS 稳定发布](https://github.com/openzfs/zfs/releases/latest) 解析一次正式版本和 GitHub 资产 SHA-256，排除预发布和非标准版本号。后者固定源码摘要。构建时校验源码，使用官方 native-deb-kmod 和 native-deb-utils。若上游变更包名或依赖，构建应失败并等待复核。
+- 完整包名为 `openzfs-<版本>-<发行版>-<代号>-<架构>-<完整内核>.tar.gz`。每包包含模块、工具、ZED 和运行库共 8 个 DEB，以及 metadata.txt 和 SHA256SUMS。构建环境可能用到 DKMS 打包工具，产物不包含 DKMS 源码包。Debian 完整包会将默认标签自动切到 `Debian-OpenZFS`。Ubuntu 完整包不能使用旧 Debian-ZFS 标签。
+- 完整包需要单独适配节点安装器。不能直接用旧模块解压逻辑，也不要未经检查在运行中的节点覆盖系统包。检查模块搜索优先级、Secure Boot 签名、系统原有 ZFS 包冲突、内核更新和回滚条件。校验文件用于检查完整性，不提供独立来源签名。这里不做节点部署或 DKMS 自动重建。
+
+## 内核选择
+
+规划时读取对应容器架构 APT 索引里的 linux-headers 包。构建指定 KVERS、KSRC 和 KOBJ，不使用 GitHub Runner 的宿主内核。内核必须精确匹配目标机的 `uname -r`、架构与发行版。没有匹配项时不会替换成相邻版本。
+
+### Ubuntu
+
+自动构建所选镜像的软件源中所有形如 `6.8.0-155-generic` 的具体头文件版本，包括 GA 和 HWE。排除元包、generic-64k、低延迟和厂商内核。只要两个架构中有一个缺少可用版本，规划就会报错。没有发行版历史归档回溯，已从 APT 下架的版本无法通过此扫描发现。
+
+按架构分别排序，每四个内核组成一个任务，共用源码下载和用户态编译，每个内核独立构建模块并生成单独的压缩包。每次最多并行六个任务。构建前检查 Release 中的同版本同名包，默认只补缺失目标。失败时不发布本轮产物。可用版本随软件源变化，发现头文件不等于已完成编译或验证模块加载。
+
+### Debian
+
+| kernels | 行为 |
+| --- | --- |
+| latest | 每个入选系列和类型取最新一个 |
+| latest-3 | 每组取最新三个，可改为 latest-1 到 latest-99 |
+| all | 取当前索引可见、符合类型的所有版本 |
+| 具体内核列表 | 空格或逗号分隔，例如 `6.1.0-37-amd64,6.1.0-37-cloud-amd64` |
+
+- Debian 分普通、cloud 两组，保留 amd64 和 arm64 后缀，支持带 +deb13 的 ABI，过滤元包、common 和 rt。使用镜像默认软件源，不保证已下架版本或 backports 可用。
+- 手填版本至少要在一个所选架构上有对应头文件。需要保证双架构都有时请核对规划列表。
+
+### 两个入口的共同选项
+
+- 每次最多 256 个矩阵任务，最多并行 6 项。ARM64 默认原生 ubuntu-24.04-arm，也可选 ubuntu-24.04 使用 QEMU。
+- 默认 `skip_existing_release=true` 按 Release 同名归档跳过，全部已存在时无编译任务。关闭时会重新构建，若同时发布将覆盖同名文件。仅当矩阵全部成功且归档数量及 SHA-256 检查通过时才开始上传。上传本身不具备事务性。
+
+## 本地检查
 
 ```bash
-sudo bash zfs-builder.sh
+python3 -m unittest discover -s ci -v
+for script in zfs-builder.sh ci/*.sh; do bash -n "$script" || exit 1; done
+actionlint .github/workflows/*.yml
+```
+
+旧版 Debian 模块构建仍可在专用 Debian 12/13 构建环境运行。脚本会调整 APT 和安装编译依赖，不建议在业务宿主机执行。
+
+```bash
 sudo bash zfs-builder.sh --list
 sudo bash zfs-builder.sh --ci --kernel 6.1.0-37-amd64
 sudo bash zfs-builder.sh --ci --all
 ```
-
-脚本会安装 `build-essential`、`dkms`、`zfs-dkms`，并会在需要时为当前系统的
-APT 源启用 `contrib` 组件。
-
-## GitHub Actions 构建
-
-仓库包含 `.github/workflows/build-zfs-modules.yml`。
-
-推送到 GitHub 后：
-
-1. 打开仓库的 `Actions` 页面。
-2. 选择 `Build ZFS modules`。
-3. 点击 `Run workflow`。
-4. 选择 Debian 镜像：`bookworm`、`trixie` 或 `bullseye`。
-5. `architectures` 默认是 `amd64 arm64`，会生成和现有 Release 一致的双架构包。
-6. `kernels` 默认填 `all`，表示构建当前 Debian 镜像中 APT 源可见的目标内核版本。
-7. `skip_existing_release` 默认开启，会自动跳过 `release_tag` 中已经存在的同名产物。
-8. `arm_runner` 默认是 `ubuntu-24.04-arm`（原生 ARM64 runner 快速编译）；如果在没有 ARM 配额的私有仓库或个人账户中运行，可选择 `ubuntu-24.04`，构建任务会自动通过 QEMU 模拟环境完成编译。
-
-```text
-6.1.0-37-amd64 6.1.0-37-cloud-amd64
-```
-
-也可以用逗号分隔：
-
-```text
-6.1.0-37-amd64,6.1.0-37-cloud-amd64
-```
-
-构建完成后，产物会出现在 workflow run 的 `Artifacts` 中。
-
-如果勾选 `publish_release`，workflow 会把 `output/*.tar.gz`
-上传到 `release_tag` 指定的 GitHub Release。默认 tag 是 `Debian-ZFS`，与当前
-仓库已有 Release 保持一致。
-
-workflow 会先生成待构建列表，然后按单个内核版本拆分成矩阵任务并行构建。这样某个
-架构或内核版本耗时较长时，已经完成的产物会先作为 artifact 保存，最后再统一发布到
-Release。
-
-矩阵构建会按架构选择宿主 runner：`amd64` 使用 `ubuntu-24.04`，`arm64` 默认使用
-`ubuntu-24.04-arm`。在 `build` 阶段已内置 QEMU 跨架构支持，即使降级使用 x64 runner
-也能稳定完成 arm64 构建。
-
-如果所有目标产物都已经存在，workflow 会正常结束，不会上传新的 artifact，也不会
-重复发布 Release asset。
-
-## 注意事项
-
-- GitHub Actions 的实际构建在 Debian Docker 容器中完成，容器架构会和目标内核架构
-  保持一致。
-- 安装 `linux-headers-*` 时会临时禁用 DKMS autoinstall，避免 header 安装阶段和显式
-  `dkms build` 阶段重复编译同一个 ZFS 模块。
-- `all` 会扫描 Debian APT 源中可见的实际内核 header 版本，但只保留普通架构 flavor
-  和 cloud flavor：`amd64` / `cloud-amd64`，以及 `arm64` / `cloud-arm64`。`rt` 等非目标
-  flavor 会被过滤；已存在于 Release 的同名产物会在安装编译依赖前跳过。
-- Release 资产命名保持为 `zfs-modules-<完整内核版本>.tar.gz`，例如
-  `zfs-modules-6.12.74+deb13+1-cloud-arm64.tar.gz`。
-- ZFS DKMS 模块必须和目标内核版本、架构、ZFS 版本匹配。
-- 默认开启 `skip_existing_release` 时，已有同名 Release 资产不会重复上传；如果关闭跳过或
-  手动放入同名产物，发布步骤会覆盖同名资产。

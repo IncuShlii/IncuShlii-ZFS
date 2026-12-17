@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Run only inside the build container. Never load modules into the runner.
+set -euo pipefail
+: "${VERSION:?}" "${DIGEST:?}" "${KERNEL:?}" "${ARCH:?}" "${ARTIFACT:?}"
+ID=$(source /etc/os-release; echo "$ID")
+VERSION_CODENAME=$(source /etc/os-release; echo "$VERSION_CODENAME")
+[[ $(dpkg --print-architecture) == "$ARCH" ]]
+read -ra kernels <<< "$KERNEL"
+(( ${#kernels[@]} > 0 ))
+apt-get -o APT::Update::Error-Mode=any update -qq
+packages=(build-essential autoconf automake libtool debhelper dh-python fakeroot
+  libaio-dev libblkid-dev libcurl4-openssl-dev libelf-dev libpam0g-dev libssl-dev
+  libtirpc-dev libudev-dev lsb-release po-debconf python3-all-dev python3-cffi
+  python3-setuptools python3-sphinx uuid-dev zlib1g-dev ca-certificates curl
+  kmod file bc flex bison dwarves gawk pkg-config)
+# Older debhelper plugins are provided by the dkms package itself.
+if apt-cache show dh-dkms >/dev/null 2>&1 && apt-cache show dh-dkms | grep '^Package: dh-dkms$' >/dev/null; then
+  packages+=(dh-dkms)
+else
+  packages+=(dkms)
+fi
+apt-get install -y -qq --no-install-recommends "${packages[@]}"
+work=$(mktemp -d)
+cd "$work"
+curl -fLsS --retry 3 --max-time 180 "https://github.com/openzfs/zfs/releases/download/zfs-$VERSION/zfs-$VERSION.tar.gz" -o src.tgz
+echo "$DIGEST  src.tgz" | sha256sum -c -
+export DEB_BUILD_OPTIONS="parallel=$(nproc) nocheck"
+# Userland does not depend on the target ABI. Build once per container.
+mkdir utils
+tar -xzf src.tgz --strip-components=1 -C utils
+(
+  cd utils
+  ./configure --with-config=user
+  make native-deb-utils
+)
+
+# A fresh source tree and subshell isolate configure caches and compiler settings.
+build_kernel() (
+  local KERNEL=$1
+  local name="openzfs-$VERSION-$ID-$VERSION_CODENAME-$ARCH-$KERNEL"
+  echo "Building $name"
+  apt-get install -y -qq --no-install-recommends "linux-headers-$KERNEL"
+  obj=$(readlink -e "/lib/modules/$KERNEL/build")
+  src=$(readlink -e "/lib/modules/$KERNEL/source" || echo "$obj")
+  test -s "$obj/Module.symvers"
+  compiler=$(sed -nE 's/^CONFIG_GCC_VERSION=([0-9]+)$/\1/p' "$obj/.config" || true)
+  if [[ -n "$compiler" ]]; then
+    major=$((compiler / 10000))
+    if [[ $(gcc -dumpversion | cut -d. -f1) != "$major" ]]; then
+      apt-get install -y -qq --no-install-recommends "gcc-$major"
+      export CC="gcc-$major"
+    fi
+  fi
+
+  mkdir "$KERNEL"
+  tar -xzf src.tgz --strip-components=1 -C "$KERNEL"
+  (
+    cd "$KERNEL"
+    ./configure --with-config=user
+    make native-deb-kmod KVERS="$KERNEL" KSRC="$src" KOBJ="$obj"
+  )
+
+  pkgdir="$work/$KERNEL/bundle"
+  mkdir "$pkgdir"
+  module="openzfs-zfs-modules-$KERNEL"
+  for pkg in "$module" openzfs-{libnvpair3,libuutil3,libzfs7,libzfsbootenv1,libzpool7,zfsutils,zfs-zed}; do
+    deb=("$pkg"_*_"$ARCH".deb)
+    [[ ${#deb[@]} == 1 && -f $deb ]]
+    [[ $(dpkg-deb -f "$deb" Package) == "$pkg" ]]
+    [[ $(dpkg-deb -f "$deb" Architecture) == "$ARCH" ]]
+    [[ $(dpkg-deb -f "$deb" Version) == "$VERSION"-* ]]
+    cp "$deb" "$pkgdir/"
+  done
+  dpkg-deb -x "$pkgdir/$module"_*.deb "$work/$KERNEL/extracted"
+  for mod in spl zfs; do
+    path=$(find "$work/$KERNEL/extracted" -type f -name "$mod.ko" -print -quit)
+    test -n "$path"
+    [[ $(modinfo -F vermagic "$path" | cut -d' ' -f1) == "$KERNEL" ]]
+    case "$ARCH" in
+      amd64) file "$path" | grep -q 'x86-64' ;;
+      arm64) file "$path" | grep -q 'aarch64' ;;
+    esac
+  done
+  [[ $(modinfo -F version "$path") == "$VERSION"-* ]]
+  cd "$pkgdir"
+  apt-get -s --no-install-recommends install ./*.deb > "$work/install-plan" || { cat "$work/install-plan"; exit 1; }
+  if grep -E '^Inst (openzfs-zfs-dkms|zfs-dkms|dkms) ' "$work/install-plan"; then exit 1; fi
+  cat > metadata.txt <<META
+distribution=$ID
+codename=$VERSION_CODENAME
+architecture=$ARCH
+kernel_version=$KERNEL
+headers_version=$(dpkg-query -W -f='${Version}' "linux-headers-$KERNEL")
+zfs_version=$VERSION
+source_sha256=$DIGEST
+META
+  sha256sum ./*.deb metadata.txt > SHA256SUMS
+  sha256sum -c SHA256SUMS
+  tar -czf "/workspace/output/$name.tar.gz" ./*.deb metadata.txt SHA256SUMS
+)
+for kernel in "${kernels[@]}"; do
+  build_kernel "$kernel"
+done

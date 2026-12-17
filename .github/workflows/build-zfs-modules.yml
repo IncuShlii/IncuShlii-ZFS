@@ -1,330 +1,141 @@
-name: Build ZFS modules
+name: Build Debian ZFS modules
 
 on:
   workflow_dispatch:
     inputs:
       debian_image:
-        description: Debian Docker image tag
-        required: true
+        description: Debian 12 / 13
         type: choice
-        default: bookworm
-        options:
-          - bookworm
-          - trixie
-          - bullseye
-      kernels:
-        description: Kernel versions separated by spaces or commas, or "all" for regular/cloud flavors
         required: true
+        default: bookworm
+        options: [bookworm, trixie]
+      source:
+        description: distro 保留原模块格式，latest 或 2.4.5 构建完整包
+        type: choice
+        required: true
+        default: distro
+        options: [distro, latest, '2.4.5']
+      kernels:
+        description: latest / latest-3 / all / 完整内核版本（空格或逗号分隔）
         type: string
+        required: true
         default: all
       architectures:
-        description: Architectures separated by spaces or commas
-        required: true
+        description: amd64 / arm64 / amd64 arm64
         type: string
-        default: amd64 arm64
-      publish_release:
-        description: Upload packages to the Debian-ZFS GitHub Release
         required: true
+        default: amd64 arm64
+      plan_only:
+        description: 仅预览目标列表，不编译或发布
+        type: boolean
+        default: false
+      publish_release:
+        description: 构建全部成功后上传 Release
         type: boolean
         default: false
       release_tag:
-        description: Release tag used when publish_release is enabled
-        required: true
+        description: Release 标签（完整包默认自动切换到 Debian-OpenZFS）
         type: string
+        required: true
         default: Debian-ZFS
       skip_existing_release:
-        description: Skip packages whose asset names already exist in release_tag
-        required: true
+        description: 跳过已发布同名包（关闭时允许覆盖）
         type: boolean
         default: true
       arm_runner:
-        description: Runner label for arm64 targets (ubuntu-24.04-arm for native ARM or ubuntu-24.04 for QEMU emulation)
-        required: true
+        description: ARM64 原生或 x64 模拟
         type: choice
+        required: true
         default: ubuntu-24.04-arm
-        options:
-          - ubuntu-24.04-arm
-          - ubuntu-24.04
+        options: [ubuntu-24.04-arm, ubuntu-24.04]
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  IMAGE: debian:${{ inputs.debian_image }}
+  RELEASE_TAG: ${{ inputs.source != 'distro' && inputs.release_tag == 'Debian-ZFS' && 'Debian-OpenZFS' || inputs.release_tag }}
+  SKIP: ${{ inputs.skip_existing_release }}
 
 jobs:
   plan:
-    name: Plan build targets
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     outputs:
+      count: ${{ steps.plan.outputs.count }}
       matrix: ${{ steps.plan.outputs.matrix }}
-      target_count: ${{ steps.plan.outputs.target_count }}
+      version: ${{ steps.plan.outputs.version }}
+      digest: ${{ steps.plan.outputs.digest }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Set up QEMU for arm64 containers
-        uses: docker/setup-qemu-action@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v4
+        if: contains(inputs.architectures, 'arm64')
         with:
           platforms: arm64
-
-      - name: Read existing Release assets
+      - run: python3 -m unittest discover -s ci
+      - id: plan
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          set -euo pipefail
-
-          mkdir -p .github-tmp
-
-          if release_id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --jq '.id' 2>/dev/null); then
-            gh api --paginate "repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?per_page=100" \
-              --jq '.[].name' \
-              | sort -u > .github-tmp/release-assets.txt
-          else
-            echo "Release ${RELEASE_TAG} does not exist yet; no assets will be skipped."
-            : > .github-tmp/release-assets.txt
-          fi
-
-          existing_count=$(wc -l < .github-tmp/release-assets.txt | tr -d " ")
-          echo "Found ${existing_count} existing Release assets."
-
-      - name: Generate build matrix
-        id: plan
-        env:
-          DEBIAN_IMAGE: debian:${{ inputs.debian_image }}
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.source }}
           KERNELS: ${{ inputs.kernels }}
           ARCHITECTURES: ${{ inputs.architectures }}
-          SKIP_EXISTING_RELEASE: ${{ inputs.skip_existing_release }}
           ARM_RUNNER: ${{ inputs.arm_runner }}
-        run: |
-          set -euo pipefail
-
-          mkdir -p .github-tmp
-          echo "Workflow SHA: ${GITHUB_SHA}"
-          echo "Checked out commit: $(git rev-parse --short HEAD)"
-
-          if [[ "${SKIP_EXISTING_RELEASE}" == "true" ]]; then
-            cp .github-tmp/release-assets.txt .github-tmp/skip-assets.txt
-          else
-            : > .github-tmp/skip-assets.txt
-          fi
-
-          normalized_arches=$(printf "%s" "${ARCHITECTURES}" | tr "," " ")
-          : > .github-tmp/targets.jsonl
-
-          for arch in ${normalized_arches}; do
-            case "${arch}" in
-              amd64|arm64) ;;
-              *)
-                echo "Unsupported architecture: ${arch}" >&2
-                exit 1
-                ;;
-            esac
-
-            docker pull --platform "linux/${arch}" "${DEBIAN_IMAGE}"
-            docker run --rm \
-              --platform "linux/${arch}" \
-              -e DEBIAN_FRONTEND=noninteractive \
-              -e KERNELS="${KERNELS}" \
-              -e SKIP_PACKAGES_FILE=/workspace/.github-tmp/skip-assets.txt \
-              -v "${GITHUB_WORKSPACE}:/workspace" \
-              -w /workspace \
-              "${DEBIAN_IMAGE}" \
-              bash -lc '
-                set -euo pipefail
-
-                apt-get update -qq >/dev/null
-
-                source /etc/os-release
-                arch=$(dpkg --print-architecture)
-
-                supported_kernel() {
-                  local kver="$1"
-                  local stem tail
-
-                  # 必须是具体内核版本 (X.Y.Z...)，排除 6.12-amd64 这类缺少 ABI/patch 版本的元包
-                  [[ "$kver" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] || return 1
-
-                  case "$arch" in
-                    amd64|arm64)
-                      if [[ "$kver" == *"-cloud-${arch}" ]]; then
-                        return 0
-                      fi
-                      [[ "$kver" == *"-${arch}" ]] || return 1
-                      stem="${kver%-${arch}}"
-                      if [[ "$stem" != *"-"* ]]; then
-                        return 0
-                      fi
-                      tail="${stem##*-}"
-                      [[ "$tail" =~ ^[0-9]+$ ]]
-                      ;;
-                    *)
-                      return 1
-                      ;;
-                  esac
-                }
-
-                add_target() {
-                  local kernel="$1"
-                  local package_file="zfs-modules-${kernel}.tar.gz"
-                  local runner
-
-                  if [[ -n "${SKIP_PACKAGES_FILE}" && -f "${SKIP_PACKAGES_FILE}" ]] \
-                    && grep -Fxq -- "${package_file}" "${SKIP_PACKAGES_FILE}"; then
-                    echo "Skip existing Release asset: ${package_file}" >&2
-                    return 0
-                  fi
-
-                  case "${arch}" in
-                    amd64) runner="ubuntu-24.04" ;;
-                    arm64) runner="${ARM_RUNNER:-ubuntu-24.04-arm}" ;;
-                    *) echo "Unsupported architecture: ${arch}" >&2; return 1 ;;
-                  esac
-
-                  printf "{\"arch\":\"%s\",\"kernel\":\"%s\",\"artifact\":\"zfs-modules-%s\",\"runner\":\"%s\"}\n" \
-                    "${arch}" "${kernel}" "${kernel}" "${runner}"
-                }
-
-                if [[ "${KERNELS}" == "all" ]]; then
-                  while IFS= read -r kernel; do
-                    [[ -z "${kernel}" ]] && continue
-                    supported_kernel "${kernel}" || continue
-                    add_target "${kernel}"
-                  done < <(
-                    apt-cache search --names-only "^linux-headers-[0-9]" 2>/dev/null \
-                      | awk "{print \$1}" \
-                      | sed "s/^linux-headers-//" \
-                      | grep -Ev "(^|-)common($|-)|-dbg$|-dbgsym$|-all(-|$)" \
-                      | sort -V
-                  )
-                else
-                  normalized=$(printf "%s" "${KERNELS}" | tr "," " ")
-                  for kernel in ${normalized}; do
-                    supported_kernel "${kernel}" || {
-                      echo "Skip ${kernel}: not a target for ${arch}" >&2
-                      continue
-                    }
-                    add_target "${kernel}"
-                  done
-                fi
-              ' >> .github-tmp/targets.jsonl
-          done
-
-          sort -u .github-tmp/targets.jsonl -o .github-tmp/targets.jsonl
-
-          target_count=$(wc -l < .github-tmp/targets.jsonl | tr -d " ")
-          echo "Planned ${target_count} build target(s)."
-          cat .github-tmp/targets.jsonl
-
-          if [[ "${target_count}" == "0" ]]; then
-            matrix='{"include":[]}'
-          else
-            matrix=$(jq -sc '{include:.}' .github-tmp/targets.jsonl)
-          fi
-
-          {
-            echo "target_count=${target_count}"
-            echo "matrix=${matrix}"
-          } >> "${GITHUB_OUTPUT}"
+        run: bash ci/prepare.sh
 
   build:
-    name: Build ${{ matrix.kernel }}
     needs: plan
-    if: ${{ needs.plan.outputs.target_count != '0' }}
+    if: needs.plan.outputs.count != '0' && !inputs.plan_only
+    name: ${{ matrix.arch }} / ${{ matrix.kernel }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 330
     strategy:
       fail-fast: false
       max-parallel: 6
-      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Set up QEMU for multi-arch containers
-        uses: docker/setup-qemu-action@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v4
+        if: matrix.arch == 'arm64' && runner.arch != 'ARM64'
         with:
           platforms: arm64
-
-      - name: Build package in Debian container
+      - name: Build and verify
         env:
-          DEBIAN_IMAGE: debian:${{ inputs.debian_image }}
-          TARGET_ARCH: ${{ matrix.arch }}
-          TARGET_KERNEL: ${{ matrix.kernel }}
-        run: |
-          set -euo pipefail
-
-          mkdir -p output
-          echo "Workflow SHA: ${GITHUB_SHA}"
-          echo "Checked out commit: $(git rev-parse --short HEAD)"
-          echo "Runner machine: $(uname -m)"
-          echo "Target architecture: ${TARGET_ARCH}"
-          echo "Target kernel: ${TARGET_KERNEL}"
-
-          docker pull --platform "linux/${TARGET_ARCH}" "${DEBIAN_IMAGE}"
-          docker run --rm \
-            --platform "linux/${TARGET_ARCH}" \
-            -e DEBIAN_FRONTEND=noninteractive \
-            -v "${GITHUB_WORKSPACE}:/workspace" \
-            -w /workspace \
-            "${DEBIAN_IMAGE}" \
-            bash zfs-builder.sh --ci --kernel "${TARGET_KERNEL}"
-
-          # Ensure artifact permissions are readable by host runner
-          chmod -R a+rX output 2>/dev/null || true
-
-      - name: Upload package artifact
-        uses: actions/upload-artifact@v7
+          ARCH: ${{ matrix.arch }}
+          KERNEL: ${{ matrix.kernel }}
+          ARTIFACT: ${{ matrix.artifact }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          DIGEST: ${{ needs.plan.outputs.digest }}
+        run: bash ci/build.sh
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
-          path: output/${{ matrix.artifact }}.tar.gz
+          path: output/${{ matrix.artifact }}.tar.gz*
           if-no-files-found: error
           retention-days: 14
 
   publish:
-    name: Publish Release assets
-    needs:
-      - plan
-      - build
-    if: ${{ always() && inputs.publish_release && needs.plan.outputs.target_count != '0' }}
-    runs-on: ubuntu-latest
+    needs: [plan, build]
+    if: inputs.publish_release && !inputs.plan_only && needs.plan.outputs.count != '0'
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
+    permissions:
+      contents: write
+    concurrency: zfs-release-${{ inputs.release_tag }}
     steps:
-      - name: Download built packages
-        uses: actions/download-artifact@v7
-        continue-on-error: true
+      - uses: actions/checkout@v6
         with:
-          pattern: zfs-modules-*
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
           path: output
           merge-multiple: true
-
-      - name: Publish GitHub Release assets
+      - name: Verify and publish
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          set -euo pipefail
-
-          shopt -s nullglob
-          packages=(output/*.tar.gz)
-
-          if [[ ${#packages[@]} -eq 0 ]]; then
-            echo "No built packages were downloaded; nothing to publish."
-            exit 0
-          fi
-
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" "${packages[@]}" --clobber
-          else
-            gh release create "${RELEASE_TAG}" "${packages[@]}" \
-              --title "${RELEASE_TAG}" \
-              --notes "ZFS prebuilt modules built by GitHub Actions run ${GITHUB_RUN_ID}."
-          fi
-
-  no-targets:
-    name: Report no new packages
-    needs: plan
-    if: ${{ needs.plan.outputs.target_count == '0' }}
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "No new packages were planned; all selected targets already exist in the Release."
+          COUNT: ${{ needs.plan.outputs.count }}
+        run: bash ci/publish.sh

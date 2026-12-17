@@ -1,0 +1,126 @@
+name: Build Ubuntu ZFS modules
+
+on:
+  workflow_dispatch:
+    inputs:
+      ubuntu_image:
+        description: Ubuntu 22.04 jammy / 24.04 noble / 26.04 resolute / 26.10 stonking
+        type: choice
+        required: true
+        default: noble
+        options: [jammy, noble, resolute, stonking]
+      plan_only:
+        description: 仅预览目标列表，不编译或发布
+        type: boolean
+        default: false
+      publish_release:
+        description: 构建全部成功后上传 Release
+        type: boolean
+        default: false
+      release_tag:
+        description: 默认 Ubuntu-ZFS 自动追加上游版本号
+        type: string
+        required: true
+        default: Ubuntu-ZFS
+      skip_existing_release:
+        description: 跳过已发布同名包（关闭时允许覆盖）
+        type: boolean
+        default: true
+      arm_runner:
+        description: ARM64 原生或 x64 模拟
+        type: choice
+        required: true
+        default: ubuntu-24.04-arm
+        options: [ubuntu-24.04-arm, ubuntu-24.04]
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ubuntu:${{ inputs.ubuntu_image }}
+  RELEASE_TAG: ${{ inputs.release_tag }}
+  SKIP: ${{ inputs.skip_existing_release }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      count: ${{ steps.plan.outputs.count }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      version: ${{ steps.plan.outputs.version }}
+      digest: ${{ steps.plan.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - run: python3 -m unittest discover -s ci
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: latest
+          KERNELS: all
+          ARCHITECTURES: amd64 arm64
+          ARM_RUNNER: ${{ inputs.arm_runner }}
+        run: bash ci/prepare.sh
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.count != '0' && !inputs.plan_only
+    name: ${{ matrix.arch }} / ${{ matrix.kernel }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v4
+        if: matrix.arch == 'arm64' && runner.arch != 'ARM64'
+        with:
+          platforms: arm64
+      - name: Build and verify
+        env:
+          ARCH: ${{ matrix.arch }}
+          KERNEL: ${{ matrix.kernel }}
+          ARTIFACT: ${{ matrix.artifact }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          DIGEST: ${{ needs.plan.outputs.digest }}
+        run: bash ci/build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: output/*.tar.gz*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: [plan, build]
+    if: inputs.publish_release && !inputs.plan_only && needs.plan.outputs.count != '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    concurrency: zfs-release-${{ needs.plan.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          path: output
+          merge-multiple: true
+      - name: Verify and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+          GH_REPO: ${{ github.repository }}
+          COUNT: ${{ needs.plan.outputs.count }}
+        run: bash ci/publish.sh

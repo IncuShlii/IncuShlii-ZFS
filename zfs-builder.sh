@@ -214,12 +214,6 @@ kernel_requires_backports_zfs() {
                 fi
             fi
             ;;
-        bullseye)
-            # Debian 11 (bullseye) 默认 5.10 内核；6.x 来自 bullseye-backports
-            if (( major >= 6 )); then
-                return 0
-            fi
-            ;;
         trixie)
             # Debian 13 (trixie) 默认就是 6.12+ 内核，源内已包含兼容的 zfs-dkms，无需 backports
             return 1
@@ -263,8 +257,8 @@ check_environment() {
     fi
 
     source /etc/os-release
-    if [[ "${ID:-}" != "debian" ]]; then
-        error "此脚本仅支持 Debian 系统（当前: ${ID:-unknown}）"
+    if [[ "${ID:-}" != "debian" || ! "${VERSION_CODENAME:-}" =~ ^(bookworm|trixie)$ ]]; then
+        error "此脚本仅支持 Debian 12 / 13（当前: ${ID:-unknown}）"
         exit 1
     fi
 }
