@@ -7,7 +7,7 @@ else
   cmd=(bash zfs-builder.sh --ci --kernel "$KERNEL")
 fi
 docker run --rm --platform "linux/$ARCH" -e DEBIAN_FRONTEND=noninteractive \
-  -e VERSION -e DIGEST -e KERNEL -e ARCH -e ARTIFACT \
+  -e VERSION -e DIGEST -e KERNEL -e DEB_TARGET_ARCH="$ARCH" -e ARTIFACT \
   -v "$GITHUB_WORKSPACE:/workspace" -w /workspace "$IMAGE" "${cmd[@]}"
 cd output
 read -ra kernels <<< "$KERNEL"

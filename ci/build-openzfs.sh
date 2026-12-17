@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Run only inside the build container. Never load modules into the runner.
 set -euo pipefail
-: "${VERSION:?}" "${DIGEST:?}" "${KERNEL:?}" "${ARCH:?}" "${ARTIFACT:?}"
+: "${VERSION:?}" "${DIGEST:?}" "${KERNEL:?}" "${DEB_TARGET_ARCH:?}" "${ARTIFACT:?}"
+# Kbuild infers ARCH from the native container. Debian amd64 is not a Kbuild ARCH.
+unset ARCH
 ID=$(source /etc/os-release; echo "$ID")
 VERSION_CODENAME=$(source /etc/os-release; echo "$VERSION_CODENAME")
-[[ $(dpkg --print-architecture) == "$ARCH" ]]
+[[ $(dpkg --print-architecture) == "$DEB_TARGET_ARCH" ]]
 read -ra kernels <<< "$KERNEL"
 (( ${#kernels[@]} > 0 ))
 apt-get -o APT::Update::Error-Mode=any update -qq
@@ -37,7 +39,7 @@ tar -xzf src.tgz --strip-components=1 -C utils
 # A fresh source tree and subshell isolate configure caches and compiler settings.
 build_kernel() (
   local KERNEL=$1
-  local name="openzfs-$VERSION-$ID-$VERSION_CODENAME-$ARCH-$KERNEL"
+  local name="openzfs-$VERSION-$ID-$VERSION_CODENAME-$DEB_TARGET_ARCH-$KERNEL"
   echo "Building $name"
   apt-get install -y -qq --no-install-recommends "linux-headers-$KERNEL"
   obj=$(readlink -e "/lib/modules/$KERNEL/build")
@@ -57,17 +59,24 @@ build_kernel() (
   (
     cd "$KERNEL"
     ./configure --with-config=user
-    make native-deb-kmod KVERS="$KERNEL" KSRC="$src" KOBJ="$obj"
+    if ! make native-deb-kmod KVERS="$KERNEL" KSRC="$src" KOBJ="$obj"; then
+      for log in build/build.log* build/config_modules/build.log*; do
+        [[ -f "$log" ]] || continue
+        echo "Kernel probe log: $log"
+        tail -n 60 "$log"
+      done
+      exit 1
+    fi
   )
 
   pkgdir="$work/$KERNEL/bundle"
   mkdir "$pkgdir"
   module="openzfs-zfs-modules-$KERNEL"
   for pkg in "$module" openzfs-{libnvpair3,libuutil3,libzfs7,libzfsbootenv1,libzpool7,zfsutils,zfs-zed}; do
-    deb=("$pkg"_*_"$ARCH".deb)
+    deb=("$pkg"_*_"$DEB_TARGET_ARCH".deb)
     [[ ${#deb[@]} == 1 && -f $deb ]]
     [[ $(dpkg-deb -f "$deb" Package) == "$pkg" ]]
-    [[ $(dpkg-deb -f "$deb" Architecture) == "$ARCH" ]]
+    [[ $(dpkg-deb -f "$deb" Architecture) == "$DEB_TARGET_ARCH" ]]
     [[ $(dpkg-deb -f "$deb" Version) == "$VERSION"-* ]]
     cp "$deb" "$pkgdir/"
   done
@@ -76,7 +85,7 @@ build_kernel() (
     path=$(find "$work/$KERNEL/extracted" -type f -name "$mod.ko" -print -quit)
     test -n "$path"
     [[ $(modinfo -F vermagic "$path" | cut -d' ' -f1) == "$KERNEL" ]]
-    case "$ARCH" in
+    case "$DEB_TARGET_ARCH" in
       amd64) file "$path" | grep -q 'x86-64' ;;
       arm64) file "$path" | grep -q 'aarch64' ;;
     esac
@@ -88,7 +97,7 @@ build_kernel() (
   cat > metadata.txt <<META
 distribution=$ID
 codename=$VERSION_CODENAME
-architecture=$ARCH
+architecture=$DEB_TARGET_ARCH
 kernel_version=$KERNEL
 headers_version=$(dpkg-query -W -f='${Version}' "linux-headers-$KERNEL")
 zfs_version=$VERSION
