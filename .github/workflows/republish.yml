@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       source_run:
-        description: 已结束的 Ubuntu 或 Debian 构建 Run ID（只补发布，不重新编译）
+        description: Ubuntu 或历史 Debian 完整包构建 Run ID（只补发布，不重新编译）
         required: true
         type: string
       version:
@@ -39,7 +39,14 @@ jobs:
           jq -e --arg repo "$GITHUB_REPOSITORY" '.event=="workflow_dispatch" and .head_branch=="main" and .head_repository.full_name==$repo and .status=="completed" and (.conclusion=="success" or .conclusion=="failure")' run.json
           case "$(jq -r .path run.json)" in
             .github/workflows/build-ubuntu-zfs-modules.yml) distro=Ubuntu; pattern=generic ;;
-            .github/workflows/build-zfs-modules.yml) distro=Debian; pattern=debian ;;
+            .github/workflows/build-zfs-modules.yml)
+              gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN/artifacts?per_page=100" \
+                --jq '.artifacts[] | select(.expired == false) | .name' > artifacts.txt
+              grep -q '^debian-' artifacts.txt || {
+                echo "No eligible Debian full packages. For module archives rerun Build Debian ZFS modules with publishing enabled." >&2
+                exit 1
+              }
+              distro=Debian; pattern=debian ;;
             *) exit 1 ;;
           esac
           sha=$(jq -er .head_sha run.json)
